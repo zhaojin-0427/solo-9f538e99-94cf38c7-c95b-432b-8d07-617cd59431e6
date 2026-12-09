@@ -81,9 +81,30 @@ data/（= Docker 命名卷 calib-data）
 ├── state.json                # mode / seq / legacy_count（原子替换）
 ├── .store.lock               # fcntl 跨进程串行化
 └── overlay/
-    ├── journal.jsonl         # 只增更正审计日志（含尾部恢复来源/槽位）
+    ├── journal.jsonl         # 只增更正审计日志（含尾部恢复来源/槽位/轮次）
+    ├── recovery.json         # 恢复轮次状态：冻结快照+逐槽进度（原子替换，强停续跑）
     └── blocks/000001-b1000.bin ...   # 每笔已确认更正的不可变 4KiB 载荷
 ```
+
+### 尾部恢复轮次语义（`POST /api/repair/recover-legacy`）
+
+恢复按“轮次”进行，逐槽用**独立短事务**处理，扫描线程不长期持有存储锁，
+因此测量台在扫描期间提交的 4 KiB 新更正能立刻拿到确认回执：
+
+- **轮次开始时冻结尾槽集合**：每轮只补录开始时已存在的完整 4 KiB 槽；
+  轮次进行中才追加到表尾的槽不属于本轮，下一轮才会看到。
+- **同块旧更正以最后一个有效槽为准**：同块多槽按槽位顺序入账，journal 中
+  seq 最大者生效。
+- **新更正优先、旧槽永久跳过**：某块在本轮开始后确认了新更正（或轮次开始时
+  已有覆盖），其对应旧槽一律跳过、不再补回，读回保留新值；跳过的块号在响应
+  与校准页明确标出（无效槽另列槽位号）。
+- **强停可续跑、入账幂等**：每处理完一个槽就原子落盘 `recovery.json`。
+  强停后用原卷重启并再次调用恢复接口，会接着处理**同一轮**的剩余尾槽；
+  已补录的槽只入账一次（轮次状态 + journal `tail_offset` 双重去重），
+  已跳过的旧值在以后重试时也不会补回。
+- 可选环境变量 `CALIB_RECOVERY_SLOT_DELAY=<毫秒>` 给每个槽加节拍，
+  便于观察“扫描期间仍可确认新更正”（默认 0，无额外开销）。
+- 纯标准库回归测试：`python3 tools/test_recovery_rounds.py`。
 
 三种下载视图（`GET /api/table/download?view=`）：
 
@@ -112,7 +133,8 @@ Compose 固定 `gunicorn -w 1 --threads 16`，故 `/api/status.pid`
 | `POST /api/mode` | `{"mode":"legacy"\|"fixed"}` 切换/回退 |
 | `POST /api/switch` / `/api/repair/enable` / `/api/rollback` | 语义别名 |
 | `POST /api/corrections` | 提交 4 KiB 块：JSON `{block,data_hex}` 或 `{block,seed,tag}`；`application/octet-stream?block=n`；`multipart` 文件 |
-| `POST /api/repair/recover-legacy` | 扫描 `table.bin` 尾部 4 KiB 槽（magic+CRC+块号校验），按序恢复为 fixed 更正 |
+| `POST /api/repair/recover-legacy` | 启动/续跑一轮尾部恢复：逐槽短事务扫描 `table.bin` 尾部 4 KiB 槽（magic+CRC+块号校验），扫描期间新更正仍可即时确认 |
+| `GET /api/repair/recovery-status` | 当前/最近恢复轮次状态：冻结槽数、进度、补录清单、跳过块号与无效槽位号 |
 | `GET /api/blocks/<n>?view=` | 单块读回：块头解析 + SHA-256 + 完整 Hex |
 | `GET /api/table/download?view=` | 流式整表下载（带 Content-Length / X-Table-View） |
 | `GET /api/table/meta?view=` | 视图长度与 SHA-256 |
@@ -144,7 +166,8 @@ curl -o fixed.bin "localhost:8080/api/table/download?view=fixed"
 ```
 calib/            Flask 应用（config/tablefmt/legacy/store/app/views/templates）
 tools/            make_sample.py、readback_check.py、legacy_writer_cli.py、
-                  strace_repro.sh、measure_disk.py、run_drill.sh
+                  strace_repro.sh、measure_disk.py、run_drill.sh、
+                  test_recovery_rounds.py（恢复轮次新语义回归，纯标准库）
 drill/drill.py    端到端演练（44 项断言，纯标准库）
 evidence/         真实运行证据：strace 日志/摘录、读回报告、drill-result.json、
                   disk-peak.json、compose 渲染配置、演练转录

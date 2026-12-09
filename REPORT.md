@@ -252,3 +252,52 @@ gunicorn gthread 命令在本机启动服务并跑通两轮演练；(c) 用解�
    `strace-live-key-lines.txt`（完整日志已被 `.gitignore` 排除，不影响仓库）。
 5. 本次未执行 `git commit`（用户未要求）；全部交付物在 `/workspace` 工作区，
    如需我可以按仓库约定提交（提交信息将附带 Co-Authored-By 行）。
+
+---
+
+## 10. 追加修复：尾部恢复轮次化（扫描期间新更正可确认）
+
+### 10.1 问题与需求
+
+旧实现 `Store.recover_legacy_tail()` 在**一个大事务**里扫完整个尾槽区间，
+扫描全程持有 `threading.RLock + flock`；校准员在网页上恢复表尾积压旧更正时，
+测量台提交的 4 KiB 新更正必须等整轮恢复结束才能拿到回执。本次按任务书把
+恢复改为“逐槽短事务的恢复轮次”，并补齐冻结快照、跳过保护与强停续跑语义。
+
+### 10.2 实现要点（`calib/store.py`、`calib/views.py`、模板）
+
+- **轮次冻结快照**：每轮开始记录当时的 `raw_size` 与尾槽数
+  （`overlay/recovery.json`，tmp+fsync+rename 原子替换），轮中新增尾槽不属本轮。
+- **逐槽短事务**：每个尾槽的读取/校验/入账在独立 `_tx()` 内完成，锁在槽与槽
+  之间释放；`POST /api/corrections` 与恢复共享同一把锁但只在单槽瞬间竞争，
+  扫描期间新更正可立即确认（实测 6 线程 30 笔并发提交在长扫描中全部秒级回执）。
+- **新值保护与跳过标记**：轮次开始时已有覆盖的块记入 `baseline_blocks`，
+  轮中由 API 新确认的块记入 `api_confirmed_blocks`；命中二者的旧槽写入
+  `skipped`（原因分别为 `baseline-override` / `newer-confirmed-correction`），
+  响应与页面给出 `skipped_blocks`；CRC/magic 失败的无效槽给 `invalid_slot_numbers`。
+  恢复自身的同块多槽不触发跳过，保证“最后一个有效槽为准”。
+- **强停续跑、幂等入账**：每槽处理完即落盘 `next_slot/processed/recovered/skipped`；
+  重启后 `_load_recovery_state()` 自动载入 `running` 轮次，再次调用恢复接口按
+  同一 `round_id` 续跑（响应带 `resumed:true`）。journal 的 `tail_offset` 与
+  轮次状态双重去重，已入账槽不会二次入账，已跳过槽以后重试也不补回。
+- 新增 `GET /api/repair/recovery-status` 与 `/api/status.recovery` 轮次摘要；
+  同进程并发第二轮恢复返回 409 并附带当前进度；`reset` 清除轮次状态。
+- 校准页新增“尾部恢复轮次”状态行与恢复面板，标出跳过块号/无效槽/轮次进度；
+  沿用既有更正、恢复、块读回接口，未改变其路径与请求格式。
+- 可选 `CALIB_RECOVERY_SLOT_DELAY`（毫秒，默认 0）给逐槽扫描加节拍，便于演示。
+
+### 10.3 实测结论（本机 gunicorn gthread，与 Dockerfile CMD 同参数）
+
+- 原有 44 项端到端演练 **44/44 全部通过**（`drill/drill.py`，未改断言）。
+- 新增纯标准库回归 `tools/test_recovery_rounds.py`：**32/32 通过**，覆盖
+  最后有效槽为准、扫描中新更正即时确认且旧槽跳过保留新值、强停后续跑同一轮、
+  入账只一次、跳过不补回、无效槽标记、轮后新槽冻结、并发 409、reset 清理。
+- HTTP 端到端专项 20 项与 SIGKILL 强停续跑专项 10 项全部通过：强停后用原卷
+  重启，恢复接口按同一 `round_id` 续跑，8 个尾槽在 journal 中恰好 8 条入账、
+  无重复 offset，同块取最后有效槽；再次重试全部去重、无新增。
+- 并发压力：100 槽扫描（约 15 s）期间 6 线程 30 笔新更正全部成功、回执 seq
+  唯一无丢失、单笔最大回执耗时 < 10 s；gunicorn 日志无 Traceback/ERROR。
+- 磁盘模型不变：不新增第二份 64 MiB 拷贝，仅多一个小型 `recovery.json`
+  （量级为 KB），峰值仍约 64.05 MiB，低于 65 MiB 预算。
+- `docker compose config -q` 校验通过；本次未改 Dockerfile/compose，
+  校准页仍以 `docker compose up --build` 启动。

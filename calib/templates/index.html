@@ -107,6 +107,7 @@
       <tr><td class="k">旧模式错写次数</td><td class="v" id="stLegacy">-</td></tr>
       <tr><td class="k">修复提交序号 / 覆盖块</td><td class="v" id="stSeq">-</td></tr>
       <tr><td class="k">被更正块号</td><td class="v" id="stOverrides">-</td></tr>
+      <tr><td class="k">尾部恢复轮次</td><td class="v" id="stRecovery">-</td></tr>
       <tr><td class="k">数据目录实占 (st_blocks)</td><td class="v" id="stDisk">-</td></tr>
       <tr><td class="k">卷可用空间</td><td class="v" id="stFree">-</td></tr>
     </table>
@@ -124,12 +125,13 @@
       <b style="color:var(--fixed)">修复模式 fixed</b>：更正写入块覆盖层，同块取最后一笔已确认；下载恒为 64 MiB。
     </p>
     <div class="btns" style="margin-top:4px">
-      <button class="btn-fixed" onclick="setMode('fixed', event)">① 切换到修复模式（启用修复）</button>
+      <button class="btn-fixed" onclick="setMode('fixed')">① 切换到修复模式（启用修复）</button>
     </div>
     <div class="btns">
-      <button class="btn-legacy" onclick="setMode('legacy', event)">② 回退到旧模式（复现旧故障）</button>
-      <button class="btn-primary" onclick="recoverTail()">③ 恢复尾部三笔错写</button>
+      <button class="btn-legacy" onclick="setMode('legacy')">② 回退到旧模式（复现旧故障）</button>
+      <button class="btn-primary" id="recoverBtn" onclick="recoverTail()">③ 恢复尾部积压旧更正</button>
     </div>
+    <div id="recoveryBox" class="hint" style="margin-top:10px;display:none;border:1px solid var(--line);border-radius:8px;padding:9px 11px;background:var(--panel2)"></div>
     <div id="modeFlash" class="flash"></div>
     <pre class="out" id="modeOut" style="display:none"></pre>
   </section>
@@ -266,6 +268,7 @@ async function refreshStatus(){
     $("stLegacy").textContent = data.corrections.legacy_write_count + " 笔";
     $("stSeq").textContent = "seq=" + data.corrections.committed_seq + "；覆盖块 " + data.corrections.overridden_block_count + " 个";
     $("stOverrides").textContent = data.corrections.overridden_blocks.length ? data.corrections.overridden_blocks.join(", ") : "（无）";
+    renderRecovery(data.recovery);
     $("stDisk").textContent = fmtBytes(data.disk.allocated_bytes) + " / 预算 " + fmtBytes(data.disk_budget_bytes);
     $("stFree").textContent = data.disk.volume && data.disk.volume.free_bytes!=null ? fmtBytes(data.disk.volume.free_bytes) : "-";
     $("healthDot").style.background = "var(--ok)"; $("healthDot").style.boxShadow="0 0 8px var(--ok)";
@@ -288,11 +291,66 @@ async function setMode(mode, ev){
   if(data.ok){ flash($("modeFlash"), "已切换到 "+mode+"，服务 PID 保持 "+data.pid+"（无重启）。", "ok"); refreshStatus(); }
   else flash($("modeFlash"), "切换失败："+(data.error||""), "err");
 }
+function renderRecovery(rec){
+  const box=$("recoveryBox"), row=$("stRecovery");
+  const btn=$("recoverBtn");
+  if(!rec){
+    box.style.display="none"; row.textContent="（无恢复轮次）";
+    if(btn) btn.disabled=false;
+    return;
+  }
+  const active = rec.state!=="done";
+  if(btn) btn.disabled = active;
+  row.innerHTML = '<span class="tag '+(active?'o':'g')+'">'+rec.state+"</span> " +
+    "轮次 "+rec.round_id+"；槽位 "+rec.processed_slots+"/"+rec.frozen_tail_slots+
+    "，已补录 "+rec.recovered_count+"，跳过 "+rec.skipped.length;
+  const skips = rec.skipped.map(s=>{
+    const why = s.reason==="baseline-override" ? "轮前已有覆盖"
+            : s.reason==="newer-confirmed-correction" ? "本轮新更正优先"
+            : s.reason==="invalid-slot" ? "槽位校验失败" : (s.reason||"跳过");
+    return (s.block==null?("槽"+s.slot):("块"+s.block))+"（"+why+"）";
+  });
+  const skipBlocks = rec.skipped_blocks && rec.skipped_blocks.length
+    ? rec.skipped_blocks.join(", ") : "（无）";
+  const invalidSlots = rec.invalid_slot_numbers && rec.invalid_slot_numbers.length
+    ? rec.invalid_slot_numbers.join(", ") : "（无）";
+  box.style.display="block";
+  box.innerHTML =
+    "<b>恢复轮次 "+rec.round_id+" · 状态 "+rec.state+(rec.resumed?"（重启续跑）":"")+"</b><br>"+
+    "开始时冻结尾槽："+rec.frozen_tail_slots+" 个（raw_size="+rec.frozen_raw_size+"）；"+
+    "进度 "+rec.processed_slots+"/"+rec.frozen_tail_slots+"，剩余 "+rec.remaining_slots+"<br>"+
+    "已补录："+rec.recovered_count+" 笔；"+
+    "<b style='color:var(--warn)'>跳过的块号："+skipBlocks+"</b>；"+
+    "无效槽位号："+invalidSlots+"<br>"+
+    (skips.length?("跳过明细："+skips.join("；")+"<br>"):"")+
+    "规则：扫描逐槽短事务进行，期间提交的新更正可立即确认；同块旧槽遇新确认更正即永久跳过，读回保留新值。";
+}
 async function recoverTail(){
-  const {data} = await api("/api/repair/recover-legacy",{method:"POST"});
-  showPre($("modeOut"), data);
-  if(data.ok){ flash($("modeFlash"), "尾部错写恢复 "+data.recovered_count+" 笔；同块最后一笔已确认生效。", "ok"); refreshStatus(); loadJournal(); }
-  else flash($("modeFlash"), "恢复失败："+(data.error||""), "err");
+  const btn=$("recoverBtn");
+  btn.disabled=true;
+  try{
+    const {status,data} = await api("/api/repair/recover-legacy",{method:"POST"});
+    showPre($("modeOut"), data);
+    if(data.ok){
+      const skipped = (data.skipped_blocks||[]).join(", ") || "（无）";
+      const invalid = (data.invalid_slot_numbers||[]).join(", ") || "（无）";
+      flash($("modeFlash"),
+        "恢复轮次 "+data.round_id+" 完成：补录 "+data.recovered_count+
+        " 笔（同块以最后一个有效槽为准），跳过块号 "+skipped+
+        "，无效槽位 "+invalid+
+        (data.resumed?"；本轮为强停后续跑，已入账槽未重复。":""), "ok");
+    }else if(status===409 && data.recovery){
+      flash($("modeFlash"), "恢复轮次正在进行中，已切换为进度轮询。", "ok");
+      renderRecovery(data.recovery);
+    }else{
+      flash($("modeFlash"), "恢复失败："+(data.error||""), "err");
+      btn.disabled=false;
+    }
+  }catch(e){
+    flash($("modeFlash"), "恢复请求异常："+e.message, "err");
+    btn.disabled=false;
+  }
+  refreshStatus(); loadJournal();
 }
 async function resetData(){
   if(!confirm("确认重置演练数据？将重建 64 MiB 原始样表并清空覆盖层/日志，模式回到 legacy。")) return;

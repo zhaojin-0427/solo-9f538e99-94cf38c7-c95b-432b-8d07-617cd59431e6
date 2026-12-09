@@ -20,7 +20,7 @@ from flask import (
 
 from . import legacy, tablefmt
 from .config import ALLOW_RESET, BLOCK_SIZE, TABLE_BLOCKS, TABLE_SIZE
-from .store import Store
+from .store import RecoveryInProgressError, RecoveryResetError, Store
 
 bp = Blueprint("calib", __name__)
 
@@ -73,6 +73,7 @@ def info():
             "POST /api/rollback",
             "POST /api/corrections (json data_hex / octet-stream / multipart)",
             "POST /api/repair/recover-legacy",
+            "GET  /api/repair/recovery-status",
             "GET  /api/table/download?view=current|original|fixed|legacy",
             "GET  /api/table/meta?view=...",
             "GET  /api/blocks/<block>?view=...",
@@ -226,14 +227,28 @@ def submit_correction():
 
 
 # ---------------------------------------------------------------------- #
-# 旧尾部错写恢复
+# 旧尾部错写恢复（逐槽短事务；扫描期间新更正仍可即时确认）
 # ---------------------------------------------------------------------- #
+@bp.get("/api/repair/recovery-status")
+def recovery_status():
+    st = store().recovery_status()
+    if st is None:
+        return jsonify({"ok": True, "active": False, "recovery": None})
+    return jsonify({"ok": True, "active": st["state"] != "done", "recovery": st})
+
+
 @bp.post("/api/repair/recover-legacy")
 def recover_legacy():
     try:
         result = store().recover_legacy_tail()
     except FileNotFoundError:
         return error("table.bin 不存在，请先初始化样表", 409)
+    except RecoveryInProgressError as exc:
+        # 已有一轮扫描在跑：返回当前轮次进度，便于页面继续轮询
+        st = store().recovery_status()
+        return error(str(exc), 409, recovery=st)
+    except RecoveryResetError as exc:
+        return error(str(exc), 409)
     result["pid"] = os.getpid()
     return jsonify(result)
 
